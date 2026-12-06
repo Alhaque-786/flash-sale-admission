@@ -9,6 +9,7 @@
 - [The problem](#the-problem)
 - [Scope of Phase 1](#scope-of-phase-1)
 - [Architecture](#architecture)
+- [Main components](#main-components)
 - [Request lifecycle](#request-lifecycle)
 - [Request states](#request-states)
 - [Guarantees and how each one is enforced](#guarantees-and-how-each-one-is-enforced)
@@ -69,6 +70,57 @@ The core idea is that **the path all 10M users hit never decides who gets a tick
 Who gets a ticket is decided separately by workers draining SQS. The incoming spike only sets how long the queue gets. How fast the expensive path runs is set by how many workers you run.
 
 **Why Redis and SQS both?** SQS is the durable work queue: it delivers each message to one consumer at a time, retries on failure, and dead-letters what keeps failing. But SQS can't answer "what's my place in line?", so Redis holds everything users query: their state, their live rank, and the ticket count.
+
+## Main components
+
+| Component | Role | Code | Scales by |
+|---|---|---|---|
+| Load balancer (Nginx or ALB) | Entry point: TLS, per-IP rate limiting, spreads traffic over API instances | Infrastructure, not in this repo | Managed service or more instances |
+| Admission API | Takes joins and status checks, records users in line, enqueues work | `src/server.ts`, `src/routes/`, `src/services/admission.service.ts` | Adding instances (it is stateless) |
+| Redis | Holds everything users query plus the ticket counter, and runs the three Lua scripts | `src/redis.ts`, `src/lua/` | A larger primary (see [Capacity](#capacity-and-scaling)) |
+| SQS FIFO queue | Buffers the spike between the API and the workers, with one consumer per lane | `src/sqs.ts`, `infra/localstack/init-sqs.sh` | More message groups (`SQS_GROUP_SHARDS`) |
+| Workers | Drain the queue and decide each request | `src/worker.ts`, `src/services/worker.service.ts` | More processes, or a higher `WORKER_CONCURRENCY` |
+| Dead-letter queue | Catches messages that keep failing, so their lane keeps moving | `infra/localstack/init-sqs.sh` | Not applicable |
+
+### Load balancer (Nginx or ALB)
+
+Not part of this repo, but the design assumes one. It terminates TLS, applies per-IP rate limits so one client can't flood `/join`, and spreads requests across API instances. It routes only to instances whose `/readyz` check passes.
+
+### Admission API
+
+- **Endpoints:** `POST /api/queue/join`, `GET /api/queue/status/:requestId`, `GET /healthz` and `GET /readyz`.
+- **On join:** validates `userId`, runs `admit.lua`, sends one SQS message, and returns the user's place in line. If the send fails, it runs `rollbackAdmission.lua` and returns `503`.
+- **On status:** makes one pipelined Redis read covering state, live rank and tickets left.
+- **Never** reads a database, takes a lock or changes inventory. It keeps no state of its own, so any instance can serve any user.
+
+### Redis
+
+The shared state, and the single place where tickets are decided.
+
+- **Keys per sale:** a dedupe hash, a join counter, the position sorted set, one state hash per request, and the inventory counter. See [Redis data model](#redis-data-model).
+- **Three Lua scripts** make each multi-step change atomic. See [Lua scripts](#lua-scripts).
+- **Requirements:** must run with `noeviction` and persistence. All of one sale's keys sit in one cluster slot.
+
+### SQS FIFO queue (`admissions.fifo`)
+
+The buffer that separates the 10M-request spike from the rate at which tickets are decided.
+
+- **One message per admitted request**, with body `{ requestId, userId, eventId, joinedAt }`.
+- **`MessageGroupId = hash(userId) % 64`** creates 64 lanes. Each lane is delivered in order and held by one consumer at a time.
+- **`MessageDeduplicationId = requestId`** makes SQS drop resends of the same request within 5 minutes.
+- **Visibility timeout** is 30 seconds. After 20 failed receives, a message moves to the dead-letter queue.
+
+### Workers
+
+- Each process runs `WORKER_CONCURRENCY` poll loops (default 4). Each loop long-polls for up to 10 messages at a time.
+- Messages are grouped by lane. Each lane is processed in order through `reserveInventory.lua`, and different lanes run in parallel. A lane stops at its first failure.
+- Successfully processed messages are deleted in one `DeleteMessageBatch` call.
+- Polling pauses while Redis is unreachable. On first boot, the worker seeds the inventory with `SETNX`.
+- On `SIGTERM`, the worker cancels open polls, finishes in-flight batches, then exits.
+
+### Dead-letter queue (`admissions-dlq.fifo`)
+
+Receives a message after 20 failed receives (about 10 minutes of retries), so one bad message can't block its lane. Alert on its depth. Replaying messages from it is safe because processing is idempotent, but replay tooling isn't built yet.
 
 ## Request lifecycle
 

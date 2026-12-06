@@ -1,0 +1,14 @@
+services:
+  redis:
+    image: redis:7.4-alpine
+    # noeviction: evicting the inventory or dedupe key mid-sale would oversell.
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    ports: ["6379:6379"]
+
+  localstack:
+    image: localstack/localstack:3.8
+    environment:
+      - SERVICES=sqs
+    ports: ["4566:4566"]
+    volumes:
+      - ./infra/localstack/init-sqs.sh:/etc/localstack/init/ready.d/init-sqs.sh

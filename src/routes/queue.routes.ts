@@ -1,21 +1,34 @@
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { admitRequest, getState } from "../services/admission.service";
 import { config } from "../config";
 
 export const queueRouter = Router();
 
-queueRouter.post("/join", async (req: Request, res: Response) => {
-  const { userId } = req.body ?? {};
-  if (!userId || typeof userId !== "string") {
-    return res.status(400).json({ error: "userId is required" });
-  }
+// Express 4 does not catch rejected promises from async handlers.
+const handle =
+  (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) =>
+    fn(req, res).catch(next);
 
-  const result = await admitRequest({ userId, eventId: config.sale.eventId });
-  return res.status(202).json(result);
-});
+queueRouter.post(
+  "/join",
+  handle(async (req, res) => {
+    // Phase 1 trusts the body. Once auth lands, take userId from the verified
+    // token instead, or anyone can queue on someone else's behalf.
+    const { userId } = req.body ?? {};
+    if (typeof userId !== "string" || userId.length === 0 || userId.length > config.api.maxUserIdLength) {
+      return res.status(400).json({ error: `userId must be a string of 1-${config.api.maxUserIdLength} chars` });
+    }
 
-queueRouter.get("/status/:requestId", async (req: Request, res: Response) => {
-  const state = await getState(config.sale.eventId, req.params.requestId);
-  if (!state) return res.status(404).json({ error: "not found" });
-  return res.json(state);
-});
+    const result = await admitRequest({ userId, eventId: config.sale.eventId });
+    return res.status(result.alreadyQueued ? 200 : 202).json(result);
+  })
+);
+
+queueRouter.get(
+  "/status/:requestId",
+  handle(async (req, res) => {
+    const state = await getState(config.sale.eventId, req.params.requestId);
+    if (!state) return res.status(404).json({ error: "Unknown or expired requestId" });
+    return res.json(state);
+  })
+);

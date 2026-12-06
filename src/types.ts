@@ -5,25 +5,28 @@ export interface AdmissionRequest {
   eventId: string;
 }
 
-export interface AdmissionResult {
+export interface QueueState {
   requestId: string;
   status: RequestStatus;
-  position: number; // 1-based; 0 once dequeued
+  joinedAt: number;
+  /** Your fixed number in line at join time; kept after the request resolves. */
+  queueNumber: number | null;
+  /** Live 1-based place among requests still waiting; null once resolved. */
+  position: number | null;
+  ticketsRemaining: number;
+  /** Suggested delay before the client polls /status again. */
+  pollAfterMs: number | null;
+}
+
+export interface AdmissionResult extends QueueState {
   alreadyQueued: boolean;
 }
 
-export interface QueueState {
+export interface AdmissionMessageBody {
   requestId: string;
   userId: string;
-  status: RequestStatus;
+  eventId: string;
   joinedAt: number;
-  position: number;
 }
 
-export interface StreamMessage {
-  id: string; // stream entry id, needed for XACK
-  requestId: string;
-  userId: string;
-  joinedAt: string;
-  seq: string;
-}
+export class ServiceUnavailableError extends Error {}

@@ -2,9 +2,8 @@ import Redis, { Result, Callback } from "ioredis";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { config } from "./config";
+import { logger } from "./logger";
 
-// Augment ioredis with the custom commands we define via defineCommand below,
-// so TypeScript knows about redis.admit(...) and redis.reserveInventory(...).
 declare module "ioredis" {
   interface RedisCommander<Context> {
     admit(
@@ -12,12 +11,22 @@ declare module "ioredis" {
       positionKey: string,
       seqKey: string,
       stateKey: string,
+      inventoryKey: string,
       userId: string,
       requestId: string,
       joinedAt: string,
       stateTtlSeconds: string,
-      callback?: Callback<[string, string, number]>
-    ): Result<[string, string, number], Context>;
+      callback?: Callback<[string, number, number, number, number]>
+    ): Result<[string, number, number, number, number], Context>;
+
+    rollbackAdmission(
+      dedupeKey: string,
+      positionKey: string,
+      stateKey: string,
+      userId: string,
+      requestId: string,
+      callback?: Callback<string>
+    ): Result<string, Context>;
 
     reserveInventory(
       inventoryKey: string,
@@ -34,23 +43,21 @@ export const redis = new Redis({
   host: config.redis.host,
   port: config.redis.port,
   password: config.redis.password,
-  // Fail fast rather than queueing commands indefinitely when Redis is down —
-  // under flash-sale load you want to shed, not back up.
-  maxRetriesPerRequest: 2,
+  // Under flash-sale load, fail fast and shed rather than buffer commands
+  // while Redis is unreachable. Requires awaiting connectRedis() at boot.
   enableOfflineQueue: false,
+  maxRetriesPerRequest: 2,
+  lazyConnect: true,
 });
 
-redis.defineCommand("admit", {
-  numberOfKeys: 4,
-  lua: readFileSync(join(__dirname, "lua", "admit.lua"), "utf8"),
-});
+const lua = (name: string) => readFileSync(join(__dirname, "lua", `${name}.lua`), "utf8");
 
-redis.defineCommand("reserveInventory", {
-  numberOfKeys: 3,
-  lua: readFileSync(join(__dirname, "lua", "reserveInventory.lua"), "utf8"),
-});
+redis.defineCommand("admit", { numberOfKeys: 5, lua: lua("admit") });
+redis.defineCommand("rollbackAdmission", { numberOfKeys: 3, lua: lua("rollbackAdmission") });
+redis.defineCommand("reserveInventory", { numberOfKeys: 3, lua: lua("reserveInventory") });
 
-redis.on("error", (err) => {
-  // eslint-disable-next-line no-console
-  console.error({ err }, "redis connection error");
-});
+redis.on("error", (err) => logger.error({ err }, "redis error"));
+
+export async function connectRedis(): Promise<void> {
+  await redis.connect();
+}

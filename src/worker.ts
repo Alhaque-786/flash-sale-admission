@@ -1,23 +1,31 @@
-import { redis } from "./redis";
+import { redis, connectRedis } from "./redis";
 import { config, keys } from "./config";
-import { runWorkerLoop } from "./services/worker.service";
+import { runWorker } from "./services/worker.service";
+import { logger } from "./logger";
 
-async function bootstrap() {
-  // Seed inventory once (idempotent — only sets if absent). In a real deploy
-  // this is a one-time ops step run before the sale opens, not on every boot.
-  await redis.setnx(keys.inventory(config.sale.eventId), config.sale.totalInventory);
+async function main() {
+  config.sqs.queueUrl; // fail fast on missing config
+  await connectRedis();
 
-  const signal = { stopped: false };
-  process.on("SIGTERM", () => (signal.stopped = true));
-  process.on("SIGINT", () => (signal.stopped = true));
+  // SETNX: only the first worker to boot seeds the sale. Restarts and extra
+  // workers leave the live counter alone.
+  const seeded = await redis.setnx(keys.inventory(config.sale.eventId), config.sale.totalInventory);
+  if (seeded) logger.info({ inventory: config.sale.totalInventory }, "inventory seeded");
 
-  // eslint-disable-next-line no-console
-  console.log("admission worker started");
-  await runWorkerLoop(signal);
+  const abort = new AbortController();
+  const stop = () => {
+    logger.info("stopping: in-flight batches finish, open polls are cancelled");
+    abort.abort();
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+
+  logger.info({ concurrency: config.worker.concurrency }, "admission worker started");
+  await runWorker(abort.signal);
+  await redis.quit();
 }
 
-bootstrap().catch((err) => {
-  // eslint-disable-next-line no-console
-  console.error(err);
+main().catch((err) => {
+  logger.fatal({ err }, "worker crashed");
   process.exit(1);
 });

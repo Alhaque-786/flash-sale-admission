@@ -4,6 +4,8 @@
 
 **Stack:** Node.js 20+ · TypeScript · Express · Redis (Lua scripts) · AWS SQS FIFO
 
+**All the core code in one file:** [CORE_CODE.md](CORE_CODE.md)
+
 ## Contents
 
 - [The problem](#the-problem)
